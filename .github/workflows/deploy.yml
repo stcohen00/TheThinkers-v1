@@ -1,0 +1,121 @@
+name: TheThinkers production
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Preview Azure changes or release the selected commit
+        type: choice
+        options: [preview, deploy]
+        default: preview
+        required: true
+
+concurrency:
+  group: thinkers-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - run: npm ci && npm run build && npm test
+      - run: npm ci --prefix web && npm run build --prefix web
+      - run: |
+          az bicep build --file infra/bootstrap.bicep --stdout > /dev/null
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_RG: ${{ vars.AZURE_RG }}
+      BASE_NAME: ${{ vars.BASE_NAME }}
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      COSMOS_ACCOUNT: ${{ vars.COSMOS_ACCOUNT }}
+      AOAI_ACCOUNT: ${{ vars.AOAI_ACCOUNT }}
+      AOAI_MODEL: ${{ vars.AOAI_MODEL }}
+      AOAI_MODEL_VERSION: ${{ vars.AOAI_MODEL_VERSION }}
+      AOAI_SKU: ${{ vars.AOAI_SKU || 'GlobalStandard' }}
+      AOAI_CAPACITY: ${{ vars.AOAI_CAPACITY || '10' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check configuration
+        env:
+          API_KEYS: ${{ secrets.API_KEYS }}
+        run: |
+          : "${AZURE_RG:?}" "${BASE_NAME:?}" "${ACR_NAME:?}" "${COSMOS_ACCOUNT:?}"
+          : "${AOAI_ACCOUNT:?}" "${AOAI_MODEL:?}" "${AOAI_MODEL_VERSION:?}"
+          [[ "$API_KEYS" =~ ^[A-Za-z0-9_-]{32,}(,[A-Za-z0-9_-]{32,})*$ ]] || {
+            echo "::error::Set API_KEYS to comma-separated base64url or hex keys of at least 32 characters each."
+            exit 1
+          }
+      - name: Build and smoke-test the production image locally
+        run: |
+          docker build --pull -t thinkers:tested .
+          export API_KEYS="$(openssl rand -hex 32)"
+          docker run -d --name smoke -p 127.0.0.1:18080:8080 -e API_KEYS -e LLM_PROVIDER=stub thinkers:tested
+          trap 'docker rm -f smoke' EXIT
+          bash scripts/check-release.sh http://127.0.0.1:18080
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Resolve bootstrapped registry
+        run: |
+          server=$(az acr show -g "$AZURE_RG" -n "$ACR_NAME" --query loginServer -o tsv)
+          echo "IMAGE=${server:?}/thethinkers:${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+      - name: Validate and preview
+        env:
+          API_KEYS: ${{ secrets.API_KEYS }}
+        run: |
+          az deployment group validate -g "$AZURE_RG" -p infra/main.bicepparam -o none
+          az deployment group what-if -g "$AZURE_RG" -p infra/main.bicepparam --result-format ResourceIdOnly
+      - name: Publish the tested image
+        if: inputs.operation == 'deploy'
+        run: |
+          az acr login -n "$ACR_NAME"
+          docker tag thinkers:tested "$IMAGE"
+          docker push "$IMAGE"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          [[ "$digest" == "${IMAGE%:*}@sha256:"* ]]
+          echo "IMAGE=$digest" >> "$GITHUB_ENV"
+      - name: Release and verify the live app
+        if: inputs.operation == 'deploy'
+        env:
+          API_KEYS: ${{ secrets.API_KEYS }}
+        run: |
+          fqdn=$(az deployment group create -g "$AZURE_RG" -n "release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            -p infra/main.bicepparam --query properties.outputs.appFqdn.value -o tsv)
+          [[ "$fqdn" == *.azurecontainerapps.io ]]
+          for attempt in {1..30}; do
+            app=$(az resource show -g "$AZURE_RG" -n "$BASE_NAME-app" --resource-type Microsoft.App/containerApps \
+              --api-version 2024-03-01 --query properties -o json)
+            if jq -e --arg image "$IMAGE" '
+              .template.containers[0].image == $image and
+              .latestRevisionName != null and .latestRevisionName == .latestReadyRevisionName
+            ' <<< "$app" >/dev/null; then
+              break
+            fi
+            if [[ $attempt == 30 ]]; then echo "::error::New revision not ready"; exit 1; fi
+            sleep 10
+          done
+          bash scripts/check-release.sh "https://$fqdn" live
+          printf 'Verified https://%s\n\nImage: `%s`\n' "$fqdn" "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
